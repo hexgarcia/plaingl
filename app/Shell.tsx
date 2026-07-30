@@ -603,6 +603,9 @@ export default function Shell({ initialEntities }: { initialEntities: EntitySumm
                 </a>
                 .
               </p>
+              <p style={{ fontSize: "0.8em", opacity: 0.7, marginBottom: 0 }}>
+                Build: <code>{process.env.NEXT_PUBLIC_COMMIT_SHA}</code>
+              </p>
             </div>
             <div className="modal-actions">
               <button className="primary" onClick={() => setShowFeedback(false)}>
