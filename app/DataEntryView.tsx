@@ -151,7 +151,10 @@ export default function DataEntryView({
         focus={focus}
         onFocusConsumed={onFocusConsumed}
         onChange={() => {
-          setRegisterVersion((v) => v + 1);
+          // RegisterView refreshes its own rows after edits; don't bump
+          // registerVersion here or it would remount and lose the current
+          // single-line / edit / account-filter state. Only the top "Basic
+          // data entry" form (submit) remounts, to surface its new row.
           onChange?.();
         }}
       />

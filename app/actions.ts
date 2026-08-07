@@ -19,6 +19,7 @@ import {
   READONLY_MSG,
 } from "./entity-helpers";
 import { templateOpenDirectives } from "@/lib/coa-templates";
+import { feedSignature } from "@/lib/feed-signature";
 import {
   parse,
   serialize,
@@ -1468,6 +1469,88 @@ export interface BankFeedRow {
   amountCents: number; // signed source amount; negative = money out of the source
   ref: string;
   splits: BankFeedSplit[]; // one or more category legs; must sum to amountCents
+  bankMemo?: string; // original downloaded bank text; stored read-only on the tx
+}
+
+// ---- bank-feed dedupe signatures ------------------------------------------
+// Deleted-from-queue signatures are persisted inside the ledger file as a
+// base64(JSON) `bb_deleted` option so they survive the plain-text round-trip
+// (the serializer rewrites `"` but never touches base64). Already-posted rows
+// are detected live against the ledger. The signature format is shared with the
+// client via lib/feed-signature so both sides compute it identically.
+
+interface DeletedSig {
+  d: string; // date
+  a: number; // signed amount cents
+  desc: string; // raw description
+}
+function decodeDeleted(ledger: Ledger): DeletedSig[] {
+  const raw = ledger.options.bb_deleted;
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+function encodeDeleted(sigs: DeletedSig[]): string {
+  return Buffer.from(JSON.stringify(sigs), "utf8").toString("base64");
+}
+
+/**
+ * Signatures for flagging re-imported bank-feed rows: `posted` (rows already in
+ * the ledger against the source account) and `deleted` (rows the user removed
+ * from the queue in the past). Match rule = date + amount + description.
+ */
+export async function getFeedSignatures(
+  id: string,
+  source: string
+): Promise<{ posted: string[]; deleted: string[] }> {
+  const text = await getLedgerText(id);
+  if (text == null) return { posted: [], deleted: [] };
+  const { ledger } = parse(text);
+  const src = (source || "").trim();
+  const posted: string[] = [];
+  for (const d of ledger.directives) {
+    if (d.kind !== "transaction") continue;
+    for (const p of d.postings) {
+      if (src && p.account !== src) continue;
+      posted.push(feedSignature(d.date, p.amount, d.narration));
+    }
+  }
+  const deleted = decodeDeleted(ledger).map((s) => feedSignature(s.d, s.a, s.desc));
+  return { posted, deleted };
+}
+
+/** Remember bank-feed rows the user removed from the queue, so future imports
+ *  can flag them as previously deleted. Persisted in the ledger's bb_deleted. */
+export async function recordDeletedFeedRows(
+  id: string,
+  rows: { date: string; amountCents: number; description: string }[]
+): Promise<WriteResult> {
+  if (id === READONLY_SAMPLE_ID) return { ok: false, error: READONLY_MSG };
+  if (!rows.length) return { ok: true };
+  const text = await getLedgerText(id);
+  if (text == null) return { ok: false, error: "Entity not found" };
+  const { ledger, errors: pre } = parse(text);
+  if (pre.length) return { ok: false, error: "Ledger has issues; refusing to write: " + pre[0].message };
+
+  const existing = decodeDeleted(ledger);
+  const seen = new Set(existing.map((s) => feedSignature(s.d, s.a, s.desc)));
+  for (const r of rows) {
+    const sig = feedSignature(r.date, r.amountCents, r.description);
+    if (!seen.has(sig)) {
+      existing.push({ d: r.date, a: r.amountCents, desc: r.description });
+      seen.add(sig);
+    }
+  }
+  ledger.options.bb_deleted = encodeDeleted(existing);
+  const next = serialize(ledger);
+  const { errors: post } = parse(next);
+  if (post.length) return { ok: false, error: "Validation failed: " + post[0].message };
+  await saveLedgerText(id, next);
+  return { ok: true };
 }
 
 /**
@@ -1532,6 +1615,8 @@ export async function commitBankFeed(
 
     const meta: Record<string, string> = {};
     if (r.ref && r.ref.trim()) meta.ref = r.ref.trim();
+    // Preserve the original downloaded bank text as a read-only memo.
+    if (r.bankMemo && r.bankMemo.trim()) meta.bankmemo = r.bankMemo.trim();
 
     const postings = [{ account: source, amount: r.amountCents, currency }];
     for (const s of r.splits) {
@@ -1583,6 +1668,7 @@ export interface RegisterRowDTO {
   filterDebit: string; // formatted leg for the filtered account
   filterCredit: string;
   runningBalance: string; // formatted; "" when unfiltered
+  bankMemo: string; // original downloaded bank text (meta "bankmemo"); "" if none
 }
 
 export interface RegisterDTO {
@@ -1701,6 +1787,7 @@ export async function getRegister(
         filterDebit: filterLeg > 0 ? fromCents(filterLeg) : "",
         filterCredit: filterLeg < 0 ? fromCents(-filterLeg) : "",
         runningBalance: filter ? fromCents(runningById.get(t.meta.id!) ?? 0) : "",
+        bankMemo: t.meta.bankmemo || "",
       };
     });
 

@@ -1,8 +1,14 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
-import { getAccounts, commitBankFeed } from "./actions";
+import {
+  getAccounts,
+  commitBankFeed,
+  getFeedSignatures,
+  recordDeletedFeedRows,
+} from "./actions";
 import { parseBankRows, toCents, fromCents } from "@/lib/beancount";
+import { feedSignature } from "@/lib/feed-signature";
 
 const UNCATEGORIZED = "Expenses:Uncategorized";
 
@@ -37,6 +43,9 @@ interface Row {
   amountCents: number; // effective (flip already applied)
   splits: Split[]; // length 1 = simple (single category); 2+ = split
   selected: boolean;
+  bankMemo: string; // original downloaded line, verbatim
+  posted: boolean; // matches a transaction already in the ledger
+  deleted: boolean; // matches a row removed from the queue in the past
 }
 
 let SEQ = 1;
@@ -55,6 +64,7 @@ export default function BankFeedView({
   const [filter, setFilter] = useState<Filter>("all");
   const [sortKey, setSortKey] = useState<SortKey>("original");
   const [bulk, setBulk] = useState(UNCATEGORIZED);
+  const [descFilter, setDescFilter] = useState("");
   const [paste, setPaste] = useState("");
   const [fileName, setFileName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -71,6 +81,12 @@ export default function BankFeedView({
       setSource(accs.find((a) => a.startsWith("Assets")) || accs[0] || "");
     });
   }, [entityId]);
+
+  // Re-flag when the source account changes (posted matches are source-specific).
+  useEffect(() => {
+    if (rows.length) void flagRows();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [source]);
 
   const sourceAccounts = useMemo(
     () => accounts.filter((a) => root(a) === "Assets" || root(a) === "Liabilities"),
@@ -103,9 +119,27 @@ export default function BankFeedView({
         amountCents: r.amountCents * s,
         splits: [{ key: SEQ++, category: UNCATEGORIZED, amount: "" }],
         selected: false,
+        bankMemo: r.raw,
+        posted: false,
+        deleted: false,
       }))
     );
     setLastKey(null);
+    void flagRows();
+  }
+
+  // Flag rows that match a transaction already posted to the ledger (against the
+  // current source account) or a row deleted from the queue in the past.
+  async function flagRows() {
+    const sig = await getFeedSignatures(entityId, source);
+    const posted = new Set(sig.posted);
+    const deleted = new Set(sig.deleted);
+    setRows((prev) =>
+      prev.map((r) => {
+        const key = feedSignature(r.date, r.amountCents, r.description);
+        return { ...r, posted: posted.has(key), deleted: deleted.has(key) };
+      })
+    );
   }
 
   function onFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -131,6 +165,20 @@ export default function BankFeedView({
         })),
       }))
     );
+    // Amounts changed, so re-evaluate the posted/deleted flags.
+    void flagRows();
+  }
+
+  // Remove a row from the queue and remember it so future imports flag it as
+  // previously deleted (persisted in the ledger file).
+  function deleteRow(row: Row) {
+    setRows((prev) => prev.filter((r) => r.key !== row.key));
+    setOkMsg(null);
+    startTransition(async () => {
+      await recordDeletedFeedRows(entityId, [
+        { date: row.date, amountCents: row.amountCents, description: row.description },
+      ]);
+    });
   }
 
   // ---- per-row field editing ----------------------------------------------
@@ -177,8 +225,17 @@ export default function BankFeedView({
 
   // ---- filter + sort ------------------------------------------------------
   const visibleRows = useMemo(() => {
-    const match = (r: Row) =>
-      filter === "all" ? true : filter === "in" ? r.amountCents > 0 : r.amountCents < 0;
+    const q = descFilter.trim().toLowerCase();
+    const match = (r: Row) => {
+      const dir = filter === "all" ? true : filter === "in" ? r.amountCents > 0 : r.amountCents < 0;
+      if (!dir) return false;
+      if (!q) return true;
+      return (
+        r.description.toLowerCase().includes(q) ||
+        r.payee.toLowerCase().includes(q) ||
+        r.bankMemo.toLowerCase().includes(q)
+      );
+    };
     const out = rows.filter(match);
     const byIndex = (a: Row, b: Row) => a.originalIndex - b.originalIndex;
     if (sortKey === "date") out.sort((a, b) => a.date.localeCompare(b.date) || byIndex(a, b));
@@ -187,7 +244,7 @@ export default function BankFeedView({
     else if (sortKey === "amount") out.sort((a, b) => a.amountCents - b.amountCents || byIndex(a, b));
     else out.sort(byIndex);
     return out;
-  }, [rows, filter, sortKey]);
+  }, [rows, filter, sortKey, descFilter]);
 
   // ---- split math + validity ---------------------------------------------
   function splitSum(r: Row): number {
@@ -243,10 +300,13 @@ export default function BankFeedView({
     if (fileRef.current) fileRef.current.value = "";
   }
 
+  // Batch-categorize ONLY the currently checked rows (not the whole queue).
   function applyBulk() {
     setRows((prev) =>
       prev.map((r) =>
-        r.splits.length === 1 ? { ...r, splits: [{ ...r.splits[0], category: bulk }] } : r
+        r.selected && r.splits.length === 1
+          ? { ...r, splits: [{ ...r.splits[0], category: bulk }] }
+          : r
       )
     );
     setOkMsg(null);
@@ -273,6 +333,7 @@ export default function BankFeedView({
       description: r.description,
       ref: r.ref,
       amountCents: r.amountCents,
+      bankMemo: r.bankMemo,
       splits:
         r.splits.length === 1
           ? [{ category: r.splits[0].category, amountCents: r.amountCents }]
@@ -291,6 +352,7 @@ export default function BankFeedView({
       setLastKey(null);
       setOkMsg(`Added ${res.added} transaction(s). ${left.length} left in the feed.`);
       onChange?.();
+      void flagRows(); // newly posted rows now flag any duplicates left in the feed
     });
   }
 
@@ -394,6 +456,20 @@ export default function BankFeedView({
         {rows.length ? (
           <div className="bf-controls">
             <div className="bf-control">
+              <span className="bf-lbl">Filter</span>
+              <input
+                value={descFilter}
+                onChange={(e) => setDescFilter(e.target.value)}
+                placeholder="e.g. American Express"
+                style={{ width: 200 }}
+              />
+              {descFilter ? (
+                <button onClick={() => setDescFilter("")} title="Clear filter">
+                  ×
+                </button>
+              ) : null}
+            </div>
+            <div className="bf-control">
               <span className="bf-lbl">Show</span>
               <select value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
                 <option value="all">All</option>
@@ -411,11 +487,11 @@ export default function BankFeedView({
               </select>
             </div>
             <div className="bf-control">
-              <button onClick={() => selectVisible(true)}>Select all</button>
+              <button onClick={() => selectVisible(true)}>Select shown</button>
               <button onClick={() => selectVisible(false)}>Select none</button>
             </div>
             <div className="bf-control">
-              <span className="bf-lbl">Set all to</span>
+              <span className="bf-lbl">Set checked to</span>
               <select value={bulk} onChange={(e) => setBulk(e.target.value)}>
                 {categoryAccounts.map((a) => (
                   <option key={a} value={a}>
@@ -423,7 +499,9 @@ export default function BankFeedView({
                   </option>
                 ))}
               </select>
-              <button onClick={applyBulk}>Apply</button>
+              <button onClick={applyBulk} disabled={selectedRows.length === 0} title="Applies to checked rows only">
+                Apply to {selectedRows.length || ""} checked
+              </button>
             </div>
           </div>
         ) : null}
@@ -456,18 +534,30 @@ export default function BankFeedView({
                   disabled={visibleRows.length === 0}
                 />
               </th>
-              <th style={{ width: 92 }}>Date</th>
+              <th style={{ width: 92, cursor: "pointer" }} onClick={() => setSortKey("date")} title="Sort by date">
+                Date{sortKey === "date" ? " ↓" : ""}
+              </th>
               <th>Payee</th>
-              <th>Description</th>
+              <th style={{ cursor: "pointer" }} onClick={() => setSortKey("description")} title="Sort by description">
+                Description{sortKey === "description" ? " ↓" : ""}
+              </th>
               <th style={{ width: 84 }}>Ref</th>
-              <th className="amount" style={{ width: 110 }}>Amount</th>
-              <th style={{ width: 300 }}>Category</th>
+              <th
+                className="amount"
+                style={{ width: 110, cursor: "pointer" }}
+                onClick={() => setSortKey("amount")}
+                title="Sort by amount"
+              >
+                Amount{sortKey === "amount" ? " ↓" : ""}
+              </th>
+              <th style={{ width: 280 }}>Category</th>
+              <th style={{ width: 40 }}></th>
             </tr>
           </thead>
           <tbody>
             {visibleRows.length === 0 ? (
               <tr>
-                <td className="muted" colSpan={7}>
+                <td className="muted" colSpan={8}>
                   {rows.length ? "No rows match this filter." : "Upload or paste a CSV to see transactions here."}
                 </td>
               </tr>
@@ -500,6 +590,25 @@ export default function BankFeedView({
                         onChange={(e) => patchRow(r.key, { description: e.target.value })}
                         style={{ width: "100%" }}
                       />
+                      {r.posted || r.deleted || r.bankMemo ? (
+                        <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 3, flexWrap: "wrap" }}>
+                          {r.posted ? (
+                            <span className="pill" style={{ background: "#fbead0", color: "#8a5a00" }} title="A matching transaction is already in the ledger">
+                              already posted
+                            </span>
+                          ) : null}
+                          {r.deleted ? (
+                            <span className="pill" style={{ background: "#f3d7d7", color: "#8a1c1c" }} title="You removed a matching row from the queue before">
+                              previously deleted
+                            </span>
+                          ) : null}
+                          {r.bankMemo ? (
+                            <span className="muted" style={{ fontSize: 11 }} title={r.bankMemo}>
+                              🏦 {r.bankMemo.length > 40 ? r.bankMemo.slice(0, 40) + "…" : r.bankMemo}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </td>
                     <td>
                       <input
@@ -557,6 +666,16 @@ export default function BankFeedView({
                         ) : null}
                       </div>
                     </td>
+                    <td className="amount">
+                      <button
+                        className="danger"
+                        title="Remove this row from the queue (remembered so future imports flag it)"
+                        onClick={() => deleteRow(r)}
+                        style={{ padding: "2px 8px", minHeight: 0 }}
+                      >
+                        ✕
+                      </button>
+                    </td>
                   </tr>
                 );
               })
@@ -569,6 +688,7 @@ export default function BankFeedView({
                   Shown: {visibleRows.length} · Money in {money(moneyIn)} · Money out {money(moneyOut)}
                 </td>
                 <td className="amount">{money(moneyIn + moneyOut)}</td>
+                <td></td>
                 <td></td>
               </tr>
             </tfoot>

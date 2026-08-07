@@ -111,6 +111,7 @@ export interface BankParsedRow {
   description: string;
   amountCents: number; // signed; negative = money out of the source account
   ref: string; // reference / check number; "" if none
+  raw: string; // the original downloaded line, verbatim (for the bank memo)
 }
 
 const BANK_HEADER_KEYS = [
@@ -140,16 +141,19 @@ const BANK_HEADER_KEYS = [
  * user to fill in. Rows without a usable date or a zero amount are dropped.
  */
 export function parseBankRows(text: string): BankParsedRow[] {
-  const rows = text
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => (line.includes("\t") ? line.split("\t").map((c) => c.trim()) : csvLine(line)));
+  const lines = text.trim().split(/\r?\n/).filter(Boolean);
+  const rows = lines.map((line) =>
+    line.includes("\t") ? line.split("\t").map((c) => c.trim()) : csvLine(line)
+  );
   if (!rows.length) return [];
 
   const headers = rows[0].map((c) => c.trim().toLowerCase().replace(/\s+/g, ""));
   const hasHeader = headers.some((h) => BANK_HEADER_KEYS.includes(h));
-  const body = hasHeader ? rows.slice(1) : rows;
+  // Keep each body row paired with its original source line for the bank memo.
+  const body = (hasHeader ? rows.slice(1) : rows).map((cells, i) => ({
+    cells,
+    raw: (hasHeader ? lines.slice(1) : lines)[i] || "",
+  }));
 
   const idx = (names: string[], fallback: number): number => {
     const found = headers.findIndex((h) => names.includes(h));
@@ -157,7 +161,7 @@ export function parseBankRows(text: string): BankParsedRow[] {
   };
 
   const out: BankParsedRow[] = [];
-  for (const cells of body) {
+  for (const { cells, raw } of body) {
     const date = normalizeDate(cells[idx(["date"], 0)] || "");
     const amountCents = toCents(cells[idx(["amount"], 2)] || "");
     if (!date || amountCents === 0) continue;
@@ -166,7 +170,7 @@ export function parseBankRows(text: string): BankParsedRow[] {
       (cells[idx(["description", "memo", "narration"], 1)] || "").trim();
     const ref =
       (cells[idx(["ref", "reference", "check", "checknumber", "check#", "docnumber", "number"], 3)] || "").trim();
-    out.push({ date, payee, description, amountCents, ref });
+    out.push({ date, payee, description, amountCents, ref, raw: raw.trim() });
   }
   return out;
 }
