@@ -21,6 +21,10 @@ import ChartView from "./ChartView";
 import ImportView from "./ImportView";
 import BankFeedView from "./BankFeedView";
 import ExportView from "./ExportView";
+import { COA_TEMPLATE_LIST } from "@/lib/coa-templates";
+
+// "Start from" dropdown values that seed a starter chart of accounts.
+const COA_PREFIX = "coa:";
 
 const TABS = ["Dash", "Summary", "Reports", "Ledger", "Journal", "Chart", "Bank Feed", "Import/Export"] as const;
 type Tab = (typeof TABS)[number];
@@ -102,7 +106,9 @@ export default function Shell({ initialEntities }: { initialEntities: EntitySumm
   // When the duplicate source changes, learn whether it's password-protected.
   useEffect(() => {
     setNSrcPass("");
-    if (!nSource) {
+    // Empty ("scratch") and starter-template ("coa:*") sources aren't real
+    // entities, so there's no protection to look up.
+    if (!nSource || nSource.startsWith(COA_PREFIX)) {
       setNSrcProtected(false);
       return;
     }
@@ -110,6 +116,12 @@ export default function Shell({ initialEntities }: { initialEntities: EntitySumm
   }, [nSource]);
 
   const active = entities.find((e) => e.id === activeId);
+
+  // Short description shown under the "Start from" picker when a starter
+  // chart of accounts is selected.
+  const coaHint = nSource.startsWith(COA_PREFIX)
+    ? COA_TEMPLATE_LIST.find((t) => COA_PREFIX + t.id === nSource)?.description ?? ""
+    : "";
 
   // Company list: the sample is always pinned first; the rest are searchable by
   // company name or owner name.
@@ -178,7 +190,14 @@ export default function Shell({ initialEntities }: { initialEntities: EntitySumm
     setNErr("");
     try {
       let created: EntitySummary;
-      if (nSource) {
+      if (nSource.startsWith(COA_PREFIX)) {
+        // Fresh entity seeded with a starter chart of accounts.
+        const template = nSource.slice(COA_PREFIX.length);
+        created = {
+          ...(await addEntity(name, owner || undefined, nPass || undefined, template)),
+          owner,
+        };
+      } else if (nSource) {
         // Duplicate from an existing entity. Protected sources need a password.
         const src = entities.find((e) => e.id === nSource);
         const res = await duplicateEntity(nSource, name, {
@@ -496,13 +515,27 @@ export default function Shell({ initialEntities }: { initialEntities: EntitySumm
                 Start from
                 <select value={nSource} onChange={(e) => setNSource(e.target.value)}>
                   <option value="">Scratch (empty ledger)</option>
-                  {entities.map((e) => (
-                    <option key={e.id} value={e.id}>
-                      Duplicate: {e.name}
-                    </option>
-                  ))}
+                  <optgroup label="Starter chart of accounts">
+                    {COA_TEMPLATE_LIST.map((t) => (
+                      <option key={t.id} value={COA_PREFIX + t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Duplicate existing">
+                    {entities.map((e) => (
+                      <option key={e.id} value={e.id}>
+                        {e.name}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </label>
+              {coaHint ? (
+                <p className="muted" style={{ fontSize: 12, margin: "-4px 0 0" }}>
+                  {coaHint}
+                </p>
+              ) : null}
               {nSource && nSrcProtected ? (
                 <label>
                   Source password

@@ -18,6 +18,7 @@ import {
   READONLY_SAMPLE_ID,
   READONLY_MSG,
 } from "./entity-helpers";
+import { templateOpenDirectives } from "@/lib/coa-templates";
 import {
   parse,
   serialize,
@@ -90,7 +91,8 @@ export async function saveLedgerText(id: string, beancount: string): Promise<voi
 export async function addEntity(
   name: string,
   owner?: string,
-  password?: string
+  password?: string,
+  coaTemplate?: string
 ): Promise<EntitySummary> {
   const id = slugify(name);
   let text =
@@ -106,6 +108,10 @@ export async function addEntity(
       '"\n';
   }
   text += "\n";
+  // Optionally seed a starter chart of accounts (open directives only, no
+  // transactions). Unknown/empty ids yield "" -> an empty ledger as before.
+  const opens = coaTemplate ? templateOpenDirectives(coaTemplate) : "";
+  if (opens) text += opens + "\n";
   await saveEntity(id, text);
   return { id, name };
 }
