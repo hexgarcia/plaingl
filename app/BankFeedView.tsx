@@ -296,6 +296,24 @@ export default function BankFeedView({
 
   const allVisibleSelected = visibleRows.length > 0 && visibleRows.every((r) => r.selected);
 
+  // The green "post selected" action is shown both above and below the table so
+  // it's reachable whether the user scrolls to the top or the bottom of a long
+  // feed. Rendered from helpers to keep the two copies identical.
+  function postButton() {
+    return (
+      <button className="primary" onClick={commit} disabled={pending || selectedRows.length === 0}>
+        {pending ? "Adding…" : `Add ${selectedRows.length || ""} selected to ledger`}
+      </button>
+    );
+  }
+  function invalidNote() {
+    return selectedInvalid ? (
+      <span className="muted" style={{ color: "#b3261e", fontSize: 12 }}>
+        {selectedInvalid} selected row(s) need attention (category or split total).
+      </span>
+    ) : null;
+  }
+
   return (
     <div className="grid">
       <div className="panel span-12">
@@ -407,6 +425,22 @@ export default function BankFeedView({
               </select>
               <button onClick={applyBulk}>Apply</button>
             </div>
+          </div>
+        ) : null}
+
+        {rows.length ? (
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              marginTop: 12,
+              alignItems: "center",
+              flexWrap: "wrap",
+              justifyContent: "flex-end",
+            }}
+          >
+            {invalidNote()}
+            {postButton()}
           </div>
         ) : null}
 
@@ -541,20 +575,23 @@ export default function BankFeedView({
           ) : null}
         </table>
 
-        <div style={{ display: "flex", gap: 8, marginTop: 14, alignItems: "center", flexWrap: "wrap" }}>
-          <button className="primary" onClick={commit} disabled={pending || selectedRows.length === 0}>
-            {pending ? "Adding…" : `Add ${selectedRows.length || ""} selected to ledger`}
-          </button>
-          {selectedInvalid ? (
-            <span className="muted" style={{ color: "#b3261e", fontSize: 12 }}>
-              {selectedInvalid} selected row(s) need attention (category or split total).
-            </span>
-          ) : null}
+        <div
+          style={{
+            display: "flex",
+            gap: 8,
+            marginTop: 14,
+            alignItems: "center",
+            flexWrap: "wrap",
+            justifyContent: "flex-end",
+          }}
+        >
+          {invalidNote()}
           {rows.length ? (
             <button onClick={clearAll} disabled={pending}>
               Clear feed
             </button>
           ) : null}
+          {postButton()}
         </div>
       </div>
     </div>

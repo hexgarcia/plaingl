@@ -5,10 +5,55 @@ import {
   getAccountRows,
   addAccount,
   removeAccount,
+  importAccounts,
   type AccountRowDTO,
 } from "./actions";
 
 const ROOTS = ["Assets", "Liabilities", "Equity", "Income", "COGS", "Expenses"];
+
+// Map common singular/typo roots to the canonical Beancount root.
+const ROOT_ALIASES: Record<string, string> = {
+  asset: "Assets",
+  assets: "Assets",
+  liability: "Liabilities",
+  liabilities: "Liabilities",
+  equity: "Equity",
+  income: "Income",
+  revenue: "Income",
+  revenues: "Income",
+  cogs: "COGS",
+  expense: "Expenses",
+  expenses: "Expenses",
+};
+
+// Beancount account segments must be single CamelCase tokens (no spaces or
+// punctuation). Turn a friendly label like "Chase Checking" into "ChaseChecking".
+function toSegment(raw: string): string {
+  const words = raw.trim().split(/[^A-Za-z0-9]+/).filter(Boolean);
+  return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("");
+}
+
+/**
+ * Normalize a raw account label into a canonical `Root:Sub:Sub` name.
+ * Accepts canonical ("Assets:Bank:Checking") or friendly ("Bank:Chase Checking")
+ * input. If the label has no recognizable root, `fallbackRoot` is used; when no
+ * fallback is given (bulk import), an unrooted label returns "" (unresolved).
+ */
+function normalizeAccount(raw: string, fallbackRoot?: string): string {
+  const n = raw.trim();
+  if (!n) return "";
+  const rawSegs = n.split(":").map((s) => s.trim()).filter(Boolean);
+  if (rawSegs.length === 0) return "";
+
+  const firstLower = rawSegs[0].toLowerCase();
+  const hasRoot = firstLower in ROOT_ALIASES;
+  if (!hasRoot && !fallbackRoot) return ""; // no root and nothing to fall back to
+  const rootSeg = hasRoot ? ROOT_ALIASES[firstLower] : (fallbackRoot as string);
+  const bodySegs = (hasRoot ? rawSegs.slice(1) : rawSegs).map(toSegment).filter(Boolean);
+  if (bodySegs.length === 0) return ""; // just a root, no leaf segment
+
+  return [rootSeg, ...bodySegs].join(":");
+}
 
 function money(display: string): string {
   const neg = display.startsWith("-");
@@ -107,6 +152,10 @@ export default function ChartView({
   const [name, setName] = useState("");
   const [opening, setOpening] = useState("");
 
+  // Bulk "import multiple accounts" state.
+  const [bulkText, setBulkText] = useState("");
+  const [bulkResult, setBulkResult] = useState<{ ok: boolean; msg: string } | null>(null);
+
   function refresh() {
     startTransition(async () => {
       setRows(await getAccountRows(entityId));
@@ -118,42 +167,9 @@ export default function ChartView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entityId]);
 
-  // Map common singular/typo roots to the canonical Beancount root.
-  const ROOT_ALIASES: Record<string, string> = {
-    asset: "Assets",
-    assets: "Assets",
-    liability: "Liabilities",
-    liabilities: "Liabilities",
-    equity: "Equity",
-    income: "Income",
-    revenue: "Income",
-    revenues: "Income",
-    cogs: "COGS",
-    expense: "Expenses",
-    expenses: "Expenses",
-  };
-
-  // Beancount account segments must be single CamelCase tokens (no spaces or
-  // punctuation). Turn a friendly label like "Chase Checking" into "ChaseChecking".
-  function toSegment(raw: string): string {
-    const words = raw.trim().split(/[^A-Za-z0-9]+/).filter(Boolean);
-    return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("");
-  }
-
+  // Single-add always has a fallback root (the Type selector).
   function fullName(): string {
-    const n = name.trim();
-    if (!n) return "";
-    // Split into segments; the user may or may not have typed a root prefix.
-    const rawSegs = n.split(":").map((s) => s.trim()).filter(Boolean);
-    if (rawSegs.length === 0) return "";
-
-    // Detect a leading root (canonical, singular, or a known alias).
-    const firstLower = rawSegs[0].toLowerCase();
-    const hasRoot = firstLower in ROOT_ALIASES;
-    const rootSeg = hasRoot ? ROOT_ALIASES[firstLower] : root;
-    const bodySegs = (hasRoot ? rawSegs.slice(1) : rawSegs).map(toSegment).filter(Boolean);
-
-    return [rootSeg, ...bodySegs].join(":");
+    return normalizeAccount(name, root);
   }
 
   function submit() {
@@ -180,6 +196,49 @@ export default function ChartView({
         setError(res.error || "Could not remove account");
         return;
       }
+      setRows(await getAccountRows(entityId));
+      onChange?.();
+    });
+  }
+
+  // Parse the paste box into canonical names (deduped) plus any lines we
+  // couldn't resolve to a root. The backend still re-validates and skips
+  // duplicates; this is just a live preview.
+  const parsedBulk = useMemo(() => {
+    const canonical: string[] = [];
+    const unresolved: string[] = [];
+    const seen = new Set<string>();
+    for (const line of bulkText.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      const norm = normalizeAccount(t);
+      if (!norm) {
+        unresolved.push(t);
+        continue;
+      }
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      canonical.push(norm);
+    }
+    return { canonical, unresolved };
+  }, [bulkText]);
+
+  function importBulk() {
+    setError(null);
+    setBulkResult(null);
+    const accounts = parsedBulk.canonical;
+    if (accounts.length === 0) return;
+    startTransition(async () => {
+      const res = await importAccounts(entityId, accounts);
+      if (!res.ok) {
+        setBulkResult({ ok: false, msg: res.error || "Import failed" });
+        return;
+      }
+      const parts = [`Added ${res.added ?? 0}`];
+      if (res.skipped) parts.push(`skipped ${res.skipped} existing`);
+      if (res.invalid && res.invalid.length) parts.push(`${res.invalid.length} invalid`);
+      setBulkResult({ ok: true, msg: parts.join(" · ") });
+      setBulkText("");
       setRows(await getAccountRows(entityId));
       onChange?.();
     });
@@ -298,6 +357,65 @@ export default function ChartView({
             </span>
           </p>
         ) : null}
+      </div>
+
+      <div className="panel span-12">
+        <details>
+          <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "1.1em" }}>
+            Import multiple accounts
+          </summary>
+          <p className="muted" style={{ marginTop: 8 }}>
+            Paste one account per line. Include the root (Assets, Liabilities,
+            Equity, Income, COGS, Expenses). Friendly names and spaces are fine —
+            e.g. <code>Assets:Bank:Chase Checking</code> becomes{" "}
+            <code>Assets:Bank:ChaseChecking</code>. Accounts that already exist
+            are skipped.
+          </p>
+          <textarea
+            rows={8}
+            spellCheck={false}
+            placeholder={"Assets:Bank:Checking\nIncome:ConsultingIncome\nExpenses:Rent"}
+            value={bulkText}
+            onChange={(e) => setBulkText(e.target.value)}
+            style={{ width: "100%", fontFamily: "monospace", fontSize: 13 }}
+          />
+          {bulkText.trim() ? (
+            <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+              {parsedBulk.canonical.length} account
+              {parsedBulk.canonical.length === 1 ? "" : "s"} ready to import
+              {parsedBulk.unresolved.length ? (
+                <>
+                  {" · "}
+                  {parsedBulk.unresolved.length} line
+                  {parsedBulk.unresolved.length === 1 ? "" : "s"} missing a root
+                  (ignored): <code>{parsedBulk.unresolved.slice(0, 3).join(", ")}</code>
+                  {parsedBulk.unresolved.length > 3 ? "…" : ""}
+                </>
+              ) : null}
+            </p>
+          ) : null}
+          {bulkResult ? (
+            bulkResult.ok ? (
+              <p style={{ color: "#1a7f45", fontWeight: 600, margin: "8px 0" }}>
+                ✓ {bulkResult.msg}
+              </p>
+            ) : (
+              <div className="notice">{bulkResult.msg}</div>
+            )
+          ) : null}
+          <button
+            className="primary"
+            onClick={importBulk}
+            disabled={pending || parsedBulk.canonical.length === 0}
+            style={{ marginTop: 8 }}
+          >
+            {pending
+              ? "Importing…"
+              : "Import " +
+                (parsedBulk.canonical.length ? parsedBulk.canonical.length + " " : "") +
+                "accounts"}
+          </button>
+        </details>
       </div>
 
       <div className="panel span-12">
