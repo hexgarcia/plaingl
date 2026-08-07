@@ -91,6 +91,25 @@ export default function Shell({ initialEntities }: { initialEntities: EntitySumm
     setLOwner(savedOwner);
   }, []);
 
+  // Deep link: a URL like /?entity=<id>&tab=Ledger&account=<acct>&tx=<id> opens
+  // that entity in the given tab focused on a specific transaction. Used by the
+  // Bank Feed "already posted ↗" link (opens in a new tab, ready to edit).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const entity = params.get("entity");
+    if (!entity) return;
+    if (!entities.some((e) => e.id === entity)) return;
+    const tabParam = params.get("tab");
+    const tx = params.get("tx") || "";
+    const account = params.get("account") || "";
+    setUnlocked((s) => new Set(s).add(entity)); // arriving via deep link implies access
+    setActiveId(entity);
+    if (tabParam && (TABS as readonly string[]).includes(tabParam)) setTab(tabParam as Tab);
+    if (tx || account) setRegisterFocus({ account, txId: tx });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     document.body.classList.toggle("pretty", theme === "pretty");
     document.body.classList.toggle("dark", theme === "dark");

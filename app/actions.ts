@@ -1498,25 +1498,41 @@ function encodeDeleted(sigs: DeletedSig[]): string {
   return Buffer.from(JSON.stringify(sigs), "utf8").toString("base64");
 }
 
+export interface PostedMatch {
+  sig: string;
+  id: string; // transaction id, for deep-linking to the Ledger
+  account: string; // the source-side account the match was found on
+}
+
 /**
  * Signatures for flagging re-imported bank-feed rows: `posted` (rows already in
- * the ledger against the source account) and `deleted` (rows the user removed
- * from the queue in the past). Match rule = date + amount + description.
+ * the ledger against the source account, with the matched transaction id) and
+ * `deleted` (rows the user removed from the queue in the past). Match rule =
+ * date + amount + description.
  */
 export async function getFeedSignatures(
   id: string,
   source: string
-): Promise<{ posted: string[]; deleted: string[] }> {
+): Promise<{ posted: PostedMatch[]; deleted: string[] }> {
   const text = await getLedgerText(id);
   if (text == null) return { posted: [], deleted: [] };
   const { ledger } = parse(text);
+  // Make sure every transaction has a stable id (persist if newly assigned) so
+  // the "already posted" badge can link to a specific transaction.
+  if (ensureIds(ledger) && id !== READONLY_SAMPLE_ID) {
+    await saveLedgerText(id, serialize(ledger));
+  }
   const src = (source || "").trim();
-  const posted: string[] = [];
+  const posted: PostedMatch[] = [];
   for (const d of ledger.directives) {
     if (d.kind !== "transaction") continue;
     for (const p of d.postings) {
       if (src && p.account !== src) continue;
-      posted.push(feedSignature(d.date, p.amount, d.narration));
+      posted.push({
+        sig: feedSignature(d.date, p.amount, d.narration),
+        id: d.meta.id || "",
+        account: p.account,
+      });
     }
   }
   const deleted = decodeDeleted(ledger).map((s) => feedSignature(s.d, s.a, s.desc));

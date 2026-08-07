@@ -45,6 +45,8 @@ interface Row {
   selected: boolean;
   bankMemo: string; // original downloaded line, verbatim
   posted: boolean; // matches a transaction already in the ledger
+  postedTxId: string; // id of the matched ledger transaction (for deep-linking)
+  postedAccount: string; // account the match was found on
   deleted: boolean; // matches a row removed from the queue in the past
 }
 
@@ -62,6 +64,7 @@ export default function BankFeedView({
   const [rows, setRows] = useState<Row[]>([]);
   const [flip, setFlip] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "posted" | "pending">("all");
   const [sortKey, setSortKey] = useState<SortKey>("original");
   const [bulk, setBulk] = useState(UNCATEGORIZED);
   const [descFilter, setDescFilter] = useState("");
@@ -121,6 +124,8 @@ export default function BankFeedView({
         selected: false,
         bankMemo: r.raw,
         posted: false,
+        postedTxId: "",
+        postedAccount: "",
         deleted: false,
       }))
     );
@@ -129,15 +134,23 @@ export default function BankFeedView({
   }
 
   // Flag rows that match a transaction already posted to the ledger (against the
-  // current source account) or a row deleted from the queue in the past.
+  // current source account, carrying its id for deep-linking) or a row deleted
+  // from the queue in the past.
   async function flagRows() {
     const sig = await getFeedSignatures(entityId, source);
-    const posted = new Set(sig.posted);
+    const postedMap = new Map(sig.posted.map((p) => [p.sig, p]));
     const deleted = new Set(sig.deleted);
     setRows((prev) =>
       prev.map((r) => {
         const key = feedSignature(r.date, r.amountCents, r.description);
-        return { ...r, posted: posted.has(key), deleted: deleted.has(key) };
+        const pm = postedMap.get(key);
+        return {
+          ...r,
+          posted: !!pm,
+          postedTxId: pm?.id || "",
+          postedAccount: pm?.account || "",
+          deleted: deleted.has(key),
+        };
       })
     );
   }
@@ -178,6 +191,22 @@ export default function BankFeedView({
       await recordDeletedFeedRows(entityId, [
         { date: row.date, amountCents: row.amountCents, description: row.description },
       ]);
+    });
+  }
+
+  // Remove every checked row from the queue at once, remembering each so future
+  // imports flag it. Handy for clearing out already-posted rows in bulk.
+  function deleteSelected() {
+    const toRemove = rows.filter((r) => r.selected);
+    if (!toRemove.length) return;
+    const keys = new Set(toRemove.map((r) => r.key));
+    setRows((prev) => prev.filter((r) => !keys.has(r.key)));
+    setOkMsg(null);
+    startTransition(async () => {
+      await recordDeletedFeedRows(
+        entityId,
+        toRemove.map((r) => ({ date: r.date, amountCents: r.amountCents, description: r.description }))
+      );
     });
   }
 
@@ -229,6 +258,9 @@ export default function BankFeedView({
     const match = (r: Row) => {
       const dir = filter === "all" ? true : filter === "in" ? r.amountCents > 0 : r.amountCents < 0;
       if (!dir) return false;
+      const status =
+        statusFilter === "all" ? true : statusFilter === "posted" ? r.posted : !r.posted;
+      if (!status) return false;
       if (!q) return true;
       return (
         r.description.toLowerCase().includes(q) ||
@@ -244,7 +276,7 @@ export default function BankFeedView({
     else if (sortKey === "amount") out.sort((a, b) => a.amountCents - b.amountCents || byIndex(a, b));
     else out.sort(byIndex);
     return out;
-  }, [rows, filter, sortKey, descFilter]);
+  }, [rows, filter, sortKey, descFilter, statusFilter]);
 
   // ---- split math + validity ---------------------------------------------
   function splitSum(r: Row): number {
@@ -478,6 +510,17 @@ export default function BankFeedView({
               </select>
             </div>
             <div className="bf-control">
+              <span className="bf-lbl">Status</span>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as "all" | "posted" | "pending")}
+              >
+                <option value="all">All</option>
+                <option value="pending">Pending (not posted)</option>
+                <option value="posted">Already posted</option>
+              </select>
+            </div>
+            <div className="bf-control">
               <span className="bf-lbl">Sort by</span>
               <select value={sortKey} onChange={(e) => setSortKey(e.target.value as SortKey)}>
                 <option value="original">Original order</option>
@@ -489,6 +532,14 @@ export default function BankFeedView({
             <div className="bf-control">
               <button onClick={() => selectVisible(true)}>Select shown</button>
               <button onClick={() => selectVisible(false)}>Select none</button>
+              <button
+                className="danger"
+                onClick={deleteSelected}
+                disabled={selectedRows.length === 0}
+                title="Remove the checked rows from the queue (remembered for future imports)"
+              >
+                Delete {selectedRows.length || ""} checked
+              </button>
             </div>
             <div className="bf-control">
               <span className="bf-lbl">Set checked to</span>
@@ -593,9 +644,20 @@ export default function BankFeedView({
                       {r.posted || r.deleted || r.bankMemo ? (
                         <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 3, flexWrap: "wrap" }}>
                           {r.posted ? (
-                            <span className="pill" style={{ background: "#fbead0", color: "#8a5a00" }} title="A matching transaction is already in the ledger">
-                              already posted
-                            </span>
+                            <a
+                              className="pill"
+                              href={
+                                `/?entity=${encodeURIComponent(entityId)}` +
+                                `&tab=Ledger&account=${encodeURIComponent(r.postedAccount || source)}` +
+                                `&tx=${encodeURIComponent(r.postedTxId)}`
+                              }
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              style={{ background: "#fbead0", color: "#8a5a00", textDecoration: "none" }}
+                              title="Open this posted transaction in the Ledger (new tab) to view or edit it"
+                            >
+                              already posted ↗
+                            </a>
                           ) : null}
                           {r.deleted ? (
                             <span className="pill" style={{ background: "#f3d7d7", color: "#8a1c1c" }} title="You removed a matching row from the queue before">
