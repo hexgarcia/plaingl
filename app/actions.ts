@@ -20,6 +20,7 @@ import {
 } from "./entity-helpers";
 import { templateOpenDirectives } from "@/lib/coa-templates";
 import { feedSignature } from "@/lib/feed-signature";
+import type { BankRule } from "@/lib/bank-rules";
 import {
   parse,
   serialize,
@@ -1562,6 +1563,40 @@ export async function recordDeletedFeedRows(
     }
   }
   ledger.options.bb_deleted = encodeDeleted(existing);
+  const next = serialize(ledger);
+  const { errors: post } = parse(next);
+  if (post.length) return { ok: false, error: "Validation failed: " + post[0].message };
+  await saveLedgerText(id, next);
+  return { ok: true };
+}
+
+// ---- bank rules -----------------------------------------------------------
+// The per-entity rules database is stored base64(JSON) in a `bb_rules` option,
+// same round-trip-safe trick as bb_deleted.
+
+/** Read the entity's bank rules (empty list if none). */
+export async function getBankRules(id: string): Promise<BankRule[]> {
+  const text = await getLedgerText(id);
+  if (text == null) return [];
+  const { ledger } = parse(text);
+  const raw = ledger.options.bb_rules;
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Replace the entity's entire bank-rules database. */
+export async function saveBankRules(id: string, rules: BankRule[]): Promise<WriteResult> {
+  if (id === READONLY_SAMPLE_ID) return { ok: false, error: READONLY_MSG };
+  const text = await getLedgerText(id);
+  if (text == null) return { ok: false, error: "Entity not found" };
+  const { ledger, errors: pre } = parse(text);
+  if (pre.length) return { ok: false, error: "Ledger has issues; refusing to write: " + pre[0].message };
+  ledger.options.bb_rules = Buffer.from(JSON.stringify(rules), "utf8").toString("base64");
   const next = serialize(ledger);
   const { errors: post } = parse(next);
   if (post.length) return { ok: false, error: "Validation failed: " + post[0].message };

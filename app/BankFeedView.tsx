@@ -6,9 +6,12 @@ import {
   commitBankFeed,
   getFeedSignatures,
   recordDeletedFeedRows,
+  getBankRules,
 } from "./actions";
 import { parseBankRows, toCents, fromCents } from "@/lib/beancount";
 import { feedSignature } from "@/lib/feed-signature";
+import { type BankRule, firstMatchingRule } from "@/lib/bank-rules";
+import BankRulesManager from "./BankRulesManager";
 
 const UNCATEGORIZED = "Expenses:Uncategorized";
 
@@ -48,6 +51,11 @@ interface Row {
   postedTxId: string; // id of the matched ledger transaction (for deep-linking)
   postedAccount: string; // account the match was found on
   deleted: boolean; // matches a row removed from the queue in the past
+  // Immutable snapshot of the parsed row, so rules always match the original
+  // downloaded data even after a rule has rewritten the payee/memo.
+  orig: { description: string; payee: string; ref: string; bankMemo: string };
+  ruleName: string; // name of the rule that last matched this row ("" = none)
+  ruleAutoPost: boolean; // the matching rule marks this row for auto-posting
 }
 
 let SEQ = 1;
@@ -76,6 +84,8 @@ export default function BankFeedView({
   const fileRef = useRef<HTMLInputElement>(null);
   const shiftRef = useRef(false);
   const [lastKey, setLastKey] = useState<number | null>(null);
+  const [rules, setRules] = useState<BankRule[]>([]);
+  const [showRules, setShowRules] = useState(false);
 
   useEffect(() => {
     startTransition(async () => {
@@ -83,11 +93,16 @@ export default function BankFeedView({
       setAccounts(accs);
       setSource(accs.find((a) => a.startsWith("Assets")) || accs[0] || "");
     });
+    getBankRules(entityId).then(setRules);
   }, [entityId]);
 
-  // Re-flag when the source account changes (posted matches are source-specific).
+  // Re-flag and re-apply rules when the source account changes (both are
+  // source-specific: posted matches and account-scoped rules).
   useEffect(() => {
-    if (rows.length) void flagRows();
+    if (rows.length) {
+      void flagRows();
+      applyRules();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source]);
 
@@ -127,10 +142,48 @@ export default function BankFeedView({
         postedTxId: "",
         postedAccount: "",
         deleted: false,
+        orig: { description: r.description, payee: r.payee, ref: r.ref, bankMemo: r.raw },
+        ruleName: "",
+        ruleAutoPost: false,
       }))
     );
     setLastKey(null);
     void flagRows();
+    // Auto-apply rules on load so categories/payees/memos are pre-filled.
+    applyRules();
+  }
+
+  // Run the rules over every row (matching against each row's ORIGINAL parsed
+  // data), filling in payee/category/memo and tagging which rule matched. Simple
+  // (single-category) rows get the rule's category; existing splits are left as
+  // they are. Called on load and via the "Apply rules" button.
+  function applyRules(useRules: BankRule[] = rules, src: string = source) {
+    if (!useRules.length) return;
+    setRows((prev) =>
+      prev.map((r) => {
+        const match = firstMatchingRule(
+          useRules,
+          {
+            description: r.orig.description,
+            payee: r.orig.payee,
+            amountCents: r.amountCents,
+            ref: r.orig.ref,
+            bankMemo: r.orig.bankMemo,
+          },
+          src
+        );
+        if (!match) return { ...r, ruleName: "", ruleAutoPost: false };
+        const next = { ...r };
+        if (match.setPayee) next.payee = match.setPayee;
+        if (match.setMemo) next.description = match.setMemo;
+        if (match.setCategory && next.splits.length === 1) {
+          next.splits = [{ ...next.splits[0], category: match.setCategory }];
+        }
+        next.ruleName = match.name;
+        next.ruleAutoPost = match.autoPost;
+        return next;
+      })
+    );
   }
 
   // Flag rows that match a transaction already posted to the ledger (against the
@@ -344,22 +397,24 @@ export default function BankFeedView({
     setOkMsg(null);
   }
 
-  function commit() {
+  // Post a specific set of rows to the ledger (shared by manual posting and
+  // one-shot auto-posting). `suffix` is appended to the success message.
+  function postRows(rowsToPost: Row[], suffix: string) {
     setError(null);
     setOkMsg(null);
     if (!source) {
       setError("Choose the source bank or credit-card account first.");
       return;
     }
-    if (!selectedRows.length) {
-      setError("Select at least one transaction to post.");
+    if (!rowsToPost.length) {
+      setError("No transactions to post.");
       return;
     }
-    if (selectedInvalid) {
-      setError("Some selected rows aren't fully categorized or their splits don't add up. Fix them or deselect.");
+    if (rowsToPost.some((r) => !rowValid(r))) {
+      setError("Some rows aren't fully categorized or their splits don't add up. Fix them or deselect.");
       return;
     }
-    const payload = selectedRows.map((r) => ({
+    const payload = rowsToPost.map((r) => ({
       date: r.date,
       payee: r.payee,
       description: r.description,
@@ -371,7 +426,7 @@ export default function BankFeedView({
           ? [{ category: r.splits[0].category, amountCents: r.amountCents }]
           : r.splits.map((s) => ({ category: s.category, amountCents: toCents(s.amount) })),
     }));
-    const postedKeys = new Set(selectedRows.map((r) => r.key));
+    const postedKeys = new Set(rowsToPost.map((r) => r.key));
     startTransition(async () => {
       const res = await commitBankFeed(entityId, source, payload);
       if (!res.ok) {
@@ -382,10 +437,21 @@ export default function BankFeedView({
       const left = rows.filter((r) => !postedKeys.has(r.key));
       setRows(left);
       setLastKey(null);
-      setOkMsg(`Added ${res.added} transaction(s). ${left.length} left in the feed.`);
+      setOkMsg(`Added ${res.added} transaction(s)${suffix}. ${left.length} left in the feed.`);
       onChange?.();
       void flagRows(); // newly posted rows now flag any duplicates left in the feed
     });
+  }
+
+  function commit() {
+    postRows(selectedRows, "");
+  }
+
+  // Rows an enabled auto-post rule matched (and that aren't already posted) —
+  // posted in one click without per-row approval.
+  const autoPostRows = rows.filter((r) => r.ruleAutoPost && !r.posted);
+  function postAutoRules() {
+    postRows(autoPostRows, " via auto-post rules");
   }
 
   const allVisibleSelected = visibleRows.length > 0 && visibleRows.every((r) => r.selected);
@@ -478,11 +544,31 @@ export default function BankFeedView({
       <div className="panel span-12">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <h2 style={{ margin: 0 }}>Review &amp; categorize</h2>
-          {rows.length ? (
-            <span className="pill">
-              {selectedRows.length} of {rows.length} selected
-            </span>
-          ) : null}
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            {rows.length ? (
+              <span className="pill">
+                {selectedRows.length} of {rows.length} selected
+              </span>
+            ) : null}
+            {rows.length && rules.length ? (
+              <button onClick={() => applyRules()} title="Re-run all rules over the current rows">
+                Apply rules
+              </button>
+            ) : null}
+            {autoPostRows.length ? (
+              <button
+                className="primary"
+                onClick={postAutoRules}
+                disabled={pending}
+                title="Post every row matched by an auto-post rule, in one shot"
+              >
+                Auto-post {autoPostRows.length}
+              </button>
+            ) : null}
+            <button onClick={() => setShowRules(true)} title="Create and manage bank rules">
+              ⚙ Rules{rules.length ? ` (${rules.length})` : ""}
+            </button>
+          </div>
         </div>
 
         {rows.length ? (
@@ -641,8 +727,17 @@ export default function BankFeedView({
                         onChange={(e) => patchRow(r.key, { description: e.target.value })}
                         style={{ width: "100%" }}
                       />
-                      {r.posted || r.deleted || r.bankMemo ? (
+                      {r.posted || r.deleted || r.bankMemo || r.ruleName ? (
                         <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 3, flexWrap: "wrap" }}>
+                          {r.ruleName ? (
+                            <span
+                              className="pill"
+                              style={{ background: r.ruleAutoPost ? "#dceafe" : "#e2efe0", color: r.ruleAutoPost ? "#1c4b82" : "#1c5a2e" }}
+                              title={r.ruleAutoPost ? "Matched an auto-post rule" : "Matched a rule"}
+                            >
+                              ⚙ {r.ruleName}{r.ruleAutoPost ? " · auto-post" : ""}
+                            </span>
+                          ) : null}
                           {r.posted ? (
                             <a
                               className="pill"
@@ -776,6 +871,20 @@ export default function BankFeedView({
           {postButton()}
         </div>
       </div>
+
+      {showRules ? (
+        <BankRulesManager
+          entityId={entityId}
+          accounts={accounts}
+          sourceAccounts={sourceAccounts}
+          initialRules={rules}
+          onClose={() => setShowRules(false)}
+          onSaved={(next) => {
+            setRules(next);
+            applyRules(next);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
